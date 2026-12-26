@@ -1,7 +1,12 @@
-numpy
-tqdm
-h5py
-transforms3d
-scikit_learn
-gorilla-core
-git+https://github.com/openai/CLIP.git
+# Tested with Python 3.12 and an NVIDIA driver supporting CUDA 12.8.
+# For another CUDA version, change "cu128" in the three places below.
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0+cu128
+torchvision==0.26.0+cu128
+numpy==2.5.5
+tqdm==4.70.2
+open_clip_torch==4.3.0
+gorilla-core==0.2.7.8
+# imported by gorilla-core but missing from its declared dependencies
+six==1.17.0
+opencv-python-headless==5.1.0.95

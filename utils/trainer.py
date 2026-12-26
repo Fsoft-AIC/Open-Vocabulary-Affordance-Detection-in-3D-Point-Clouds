@@ -1,93 +1,57 @@
-import numpy as np
-import torch
-import torch.nn as nn
-import os
 from os.path import join as opj
-from tqdm import tqdm
-from tensorboardX import SummaryWriter
-from utils import *
-from utils.eval import evaluation
 from time import time
 
+import torch
+import torch.nn.functional as F
+from torch.nn.modules.batchnorm import _BatchNorm
+from tqdm import tqdm
 
-class Trainer(object):
-    def __init__(self, cfg, running):
-        super().__init__()
-        self.cfg = cfg
-        self.work_dir = self.cfg.work_dir
-        self.writer = SummaryWriter(self.work_dir)
-        self.logger = running['logger']
-        self.model = running["model"]
-        self.dataset_dict = running["dataset_dict"]
-        self.loader_dict = running["loader_dict"]
-        self.train_loader = self.loader_dict.get("train_loader", None)
-        self.val_loader = self.loader_dict.get("val_loader", None)
-        self.loss = running["loss"]
-        self.optim_dict = running["optim_dict"]
-        self.optimizer = self.optim_dict.get("optimizer", None)
-        self.scheduler = self.optim_dict.get("scheduler", None)
-        self.epoch = 0
-        self.best_val_mIoU = 0.0
-        self.bn_momentum = self.cfg.training_cfg.get('bn_momentum', None)
-        self.train_affordance = cfg.training_cfg.train_affordance
-        self.val_affordance = cfg.training_cfg.val_affordance
-        return
+from .eval import evaluation
 
-    def train(self):
-        train_loss = 0.0
-        count = 0.0
+
+class Trainer:
+    """Training loop, with an evaluation after each epoch."""
+    def __init__(self, cfg, model, train_set, val_set, optimizer, scheduler, logger):
+        self.cfg = cfg.training_cfg
+        self.work_dir = cfg.work_dir
+        self.model = model
+        self.train_set = train_set
+        self.val_set = val_set
+        self.optimizer = optimizer
+        self.scheduler = scheduler
+        self.logger = logger
+        self.weights = train_set.class_weights(len(self.cfg.train_affordance))
+        self.best_mIoU = 0.0
+
+    def train_epoch(self, epoch):
         self.model.train()
-        num_batches = len(self.train_loader)
+        if self.cfg.get('bn_momentum'):
+            for m in self.model.modules():
+                if isinstance(m, _BatchNorm):
+                    m.momentum = self.cfg.bn_momentum(epoch)
+
         start = time()
-        self.logger.cprint("Epoch(%d) begin training........" % self.epoch)
-        for data, _, label, _, _ in tqdm(self.train_loader, total=len(self.train_loader), smoothing=0.9):
-            data, label = data.float().cuda(), label.float().cuda()
-            
-            data = data.permute(0, 2, 1)
-            label = torch.squeeze(label).long().contiguous()
-            batch_size = data.size()[0]
-            num_point = data.size()[2]
+        total_loss, num_batches = 0.0, len(self.train_set) // self.cfg.batch_size
+        batches = self.train_set.batches(self.cfg.batch_size, self.model.sample_points, shuffle=True, drop_last=True)
+        for xyz, labels, samples in tqdm(batches, total=num_batches, desc=f'Epoch {epoch}', leave=False):
             self.optimizer.zero_grad()
-            afford_pred = self.model(data, self.train_affordance)
-
-            afford_pred = afford_pred.contiguous()
-            loss = self.loss(afford_pred, label)
-
+            loss = F.nll_loss(self.model(xyz, self.cfg.train_affordance, samples), labels, weight=self.weights)
             loss.backward()
             self.optimizer.step()
-
-            count += batch_size * num_point
-            train_loss += loss.item()
+            total_loss += loss.detach()
         self.scheduler.step()
-        if self.bn_momentum != None:
-            self.model.apply(lambda x: self.bn_momentum(x, self.epoch))
-        epoch_time = time() - start
-        outstr = 'Train(%d), loss: %.6f, time: %d s' % (
-            self.epoch, train_loss*1.0/num_batches, epoch_time//1)
-        self.writer.add_scalar('Loss', train_loss*1.0/num_batches, self.epoch)
-        self.logger.cprint(outstr)
-        self.epoch += 1
+        self.logger.cprint(f'Epoch {epoch}, loss: {total_loss.item() / num_batches:.4f}, time: {time() - start:.0f} s')
 
-    def val(self):
-        self.logger.cprint('Epoch(%d) begin validating......' % (self.epoch-1))
-        mIoU = evaluation(self.logger, self.model,
-                         self.val_loader, self.val_affordance)
-
-        if mIoU >= self.best_val_mIoU:
-            self.best_val_mIoU = mIoU
-            self.logger.cprint('Saving model......')
-            self.logger.cprint('Best mIoU: %f' % self.best_val_mIoU)
-            torch.save(self.model.state_dict(),
-                   opj(self.work_dir, 'best_model.t7'))
-
-        torch.save(self.model.state_dict(),
-                      opj(self.work_dir, 'current_model.t7'))
+    def evaluate(self, affordances):
+        return evaluation(self.model, self.val_set, affordances, self.cfg.batch_size, self.logger.cprint)
 
     def run(self):
-        EPOCH = self.cfg.training_cfg.epoch
-        workflow = self.cfg.training_cfg.workflow
-        while self.epoch < EPOCH:
-            for key, running_epoch in workflow.items():
-                epoch_runner = getattr(self, key)
-                for e in range(running_epoch):
-                    epoch_runner()
+        for epoch in range(self.cfg.epoch):
+            self.train_epoch(epoch)
+            mIoU = self.evaluate(self.cfg.train_affordance)
+            self.evaluate(self.cfg.open_vocab_affordance)   # only to monitor it
+            if mIoU >= self.best_mIoU:
+                self.best_mIoU = mIoU
+                self.logger.cprint(f'Saving model...... Best mIoU: {mIoU:.4f}')
+                torch.save(self.model.state_dict(), opj(self.work_dir, 'best_model.t7'))
+            torch.save(self.model.state_dict(), opj(self.work_dir, 'current_model.t7'))

@@ -1,7 +1,7 @@
-.vscode/
 __pycache__/
-**.o
-**.so
-*.pkl
-*.ipynb
-*.log
+.ruff_cache/
+.vscode/
+log/
+data/
+checkpoints/
+*.pdf
